@@ -3,9 +3,10 @@
 # homewatch-backup.timer; settings come from /opt/homewatch/.env:
 #   BACKUP_BUCKET   the S3 bucket, kept in .env so its name stays out of git
 #   NTFY_URL        optional: where to push an alert if the backup fails
-# The server's IAM role may only add files under nightly/ and can't delete
-# anything, so a break-in can't erase old backups. An S3 lifecycle rule
-# removes backups after 30 days.
+# The server's IAM role may only add and read files under nightly/ and can't
+# delete anything, and bucket versioning keeps any overwritten backup as an
+# older version, so a break-in can't erase old backups. An S3 lifecycle rule
+# retires each backup after 30 days and deletes it for good 7 days later.
 set -Eeuo pipefail
 
 on_error() {

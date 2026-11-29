@@ -10,7 +10,7 @@ home goes quiet — a power cut, an internet outage, a dead hub — and sends an
 > internet can't report its own failure, so something outside the home has to notice the
 > silence.
 
-**Phase 1** ran everything locally with Docker Compose, and **Phase 2** added tests and CI on every push. Since Nov 16, 2026, the cloud side runs on **AWS**: one EC2 server running the same Docker Compose stack behind HTTPS (Phase 3A). Next come backups and alarms, then fault-injection testing (4) and anomaly detection (5).
+**Phase 1** ran everything locally with Docker Compose, and **Phase 2** added tests and CI on every push. Since Nov 16, 2026, the cloud side runs on **AWS**: one EC2 server running the same Docker Compose stack behind HTTPS (Phase 3A), with nightly backups to S3 that have passed a restore test. Next come alarms, then fault-injection testing (4) and anomaly detection (5).
 
 ```
   HOME  (Raspberry Pi, Home Assistant OS)            CLOUD  (one AWS EC2 server, Docker Compose)
@@ -61,7 +61,7 @@ version (Lambda, API Gateway, RDS) is Phase 3B.
 | HTTPS | Caddy reverse proxy with automatic Let's Encrypt certificates | The API is never reachable directly, and certificates renew on their own |
 | Production settings | `docker-compose.prod.yml` adds Caddy, removes the API's published port (`ports: !reset []`) and turns off the Swagger page; `.env` sets `COMPOSE_FILE` so plain `docker compose` uses both files | One compose file for development, a small override for production |
 | Secrets | `.env` lives only on the server (`chmod 600`), with a database password from `openssl rand` | Nothing secret in git |
-| Storage | A private S3 bucket in the account regional namespace, public access blocked, encrypted | Carried the database during the move; will hold nightly backups |
+| Storage | A private S3 bucket in the account regional namespace: public access blocked, encrypted, versioned | Carried the database during the move; now holds the nightly backups |
 | Cost | Roughly $15–20 a month, covered by AWS credits at first, with a budget alert | |
 
 Live health check: https://api.tidelinehomemonitoring.com/healthz
@@ -82,6 +82,21 @@ The move from my PC to AWS lost no data:
 
 The copy was rehearsed first on practice databases: it loaded cleanly, the home's existing
 API key still worked, and resent events counted as duplicates.
+
+### Nightly backups (since Nov 21, 2026)
+
+A systemd timer runs [`deploy/backup.sh`](deploy/backup.sh) at 3:30 a.m. New York time:
+`pg_dump -Fc`, a `pg_restore --list` check that the file reads back, then an upload to
+`nightly/` in the S3 bucket. If any step fails, an ntfy alert reaches my phone.
+
+- **The server can't erase its own backups.** Its IAM role may only add and read files
+  under `nightly/`, with no delete, and bucket versioning keeps any overwritten backup as an
+  older version.
+- **Retention:** a lifecycle rule retires each backup after 30 days and deletes it for good
+  7 days later. It also clears the pieces of failed uploads.
+- **Restore drill (Nov 28, 2026):** last night's backup, restored into a fresh Postgres 16
+  container, matched the live database's counts exactly for everything stored before that
+  day: 1 home, 28,879 heartbeats, 291,457 events and 28 alerts.
 
 ---
 
@@ -429,8 +444,9 @@ and it moves to Lambda unchanged.
 
 ## Known limits (and which phase fixes them)
 
-- **No backups or server alarm yet.** The database lives on the server's EBS disk, which
-  survives reboots; nightly backups to S3 and a CloudWatch alarm come next.
+- **No server alarm yet.** The watchdog runs on the server, so if the server itself stops,
+  nothing alerts me; a CloudWatch alarm and an outside check come next. (Nightly backups
+  to S3 are in place and restore-tested; see Running on AWS.)
 - **Plain HTTP when run locally.** Fine on a home network; the AWS server is HTTPS only.
 - **No rate limiting or request-size cap** yet — API Gateway provides both (Phase 3B).
 - **No data retention yet.** At a 60 s heartbeat, each home adds ~1,440 heartbeat rows a
@@ -449,7 +465,7 @@ and it moves to Lambda unchanged.
 |---|---|---|
 | 1 ✅ | Local API, schema, agent, watchdog | FastAPI, PostgreSQL, SQLAlchemy/Alembic, Docker Compose, asyncio |
 | 2 ✅ | Unit tests for the API and agent, GitHub Actions on every push | pytest, GitHub Actions |
-| 3A | Live since Nov 16, 2026: one EC2 server running the same Compose stack, HTTPS with Caddy, Session Manager instead of SSH, the live system moved over with no data lost. Next: nightly backups to S3, a CloudWatch alarm and an outside check | EC2, IAM, S3, Systems Manager, DNS, TLS |
+| 3A | Live since Nov 16, 2026: one EC2 server running the same Compose stack, HTTPS with Caddy, Session Manager instead of SSH, the live system moved over with no data lost, nightly backups to S3 since Nov 21 (restore-tested). Next: a CloudWatch alarm and an outside check | EC2, IAM, S3, Systems Manager, DNS, TLS, systemd, pg_dump/pg_restore |
 | 3B | Serverless: API on Lambda + API Gateway (cheapest at this scale), RDS, EventBridge watchdog, SNS alerts, S3 archive, CloudWatch | AWS Lambda, API Gateway, RDS, EventBridge |
 | 4 | Automated fault injection: time-to-alert under a threshold, malformed and duplicate data | test automation, reliability engineering |
 | 5 | Anomaly detection: freezer drift, unusual water use | time-series analysis, ML |
