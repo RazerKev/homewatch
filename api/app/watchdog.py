@@ -36,6 +36,7 @@ from .db import get_sessionmaker
 from .health import HomeStatus, alert_kind, evaluate, gap_start
 from .logging_setup import configure_logging
 from .models import Alert, Home
+from .outside_check import OutsideCheck
 
 log = logging.getLogger("homewatch.watchdog")
 
@@ -167,10 +168,17 @@ def build_sinks(settings: Settings) -> list[AlertSink]:
     return sinks
 
 
+def build_outside_check(settings: Settings) -> OutsideCheck | None:
+    if settings.healthcheck_url is None:
+        return None
+    return OutsideCheck(settings.healthcheck_url.get_secret_value())
+
+
 def main() -> None:
     settings = get_settings()
     configure_logging(settings.log_level)
     sinks = build_sinks(settings)
+    outside_check = build_outside_check(settings)
     tz = ZoneInfo(settings.alert_timezone)
     make_session = get_sessionmaker()
 
@@ -180,7 +188,11 @@ def main() -> None:
 
     log.info(
         "watchdog started",
-        extra={"interval_s": settings.watchdog_interval_s, "channels": [type(s).__name__ for s in sinks]},
+        extra={
+            "interval_s": settings.watchdog_interval_s,
+            "channels": [type(s).__name__ for s in sinks],
+            "outside_check": outside_check is not None,
+        },
     )
     watching_since = None # set from the database clock by the first check that reaches it
     while not stop.is_set():
@@ -195,6 +207,8 @@ def main() -> None:
                 result = run_check(session, sinks, tz, watching_since)
             if result.transitions or result.alerts_delivered or result.alerts_failed:
                 log.info("check complete", extra=vars(result))
+            if outside_check is not None:
+                outside_check.ping(time.monotonic())  # only after a check that worked
         except Exception:  # noqa: BLE001 — database down etc.; try again next tick
             log.exception("watchdog check failed")
         stop.wait(max(0.0, settings.watchdog_interval_s - (time.monotonic() - started)))

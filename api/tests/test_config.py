@@ -27,3 +27,18 @@ def test_blank_ntfy_url_means_no_phone_alerts():
     # The pilot bug: Docker Compose passes unset variables as empty strings, so the validator must convert "" to None.
     settings = Settings(database_url=DB, ntfy_url="")
     assert settings.ntfy_url is None
+
+def test_rejects_healthcheck_url_without_https():
+    # Same lesson as NTFY_URL: a half-pasted URL should stop the watchdog at startup.
+    with pytest.raises(ValidationError):
+        Settings(database_url=DB, healthcheck_url="hc-ping.com/check-id")
+
+def test_healthcheck_error_does_not_show_the_check_id():
+    # Anyone with the ping URL could send fake "I'm alive" pings, so it stays out of logs.
+    with pytest.raises(ValidationError) as error:
+        Settings(database_url=DB, healthcheck_url="hc-ping,com/secret-check-id-123")
+    assert "secret-check-id-123" not in str(error.value)
+
+def test_blank_healthcheck_url_means_no_outside_check():
+    settings = Settings(database_url=DB, healthcheck_url="")
+    assert settings.healthcheck_url is None

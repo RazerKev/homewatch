@@ -70,6 +70,7 @@ services:
       ALERT_TIMEZONE: ${ALERT_TIMEZONE:-America/New_York}
       NTFY_URL: ${NTFY_URL:-}
       NTFY_TOKEN: ${NTFY_TOKEN:-}
+      HEALTHCHECK_URL: ${HEALTHCHECK_URL:-}
     depends_on:
       migrate:
         condition: service_completed_successfully
