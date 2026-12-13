@@ -10,7 +10,7 @@ home goes quiet — a power cut, an internet outage, a dead hub — and sends an
 > internet can't report its own failure, so something outside the home has to notice the
 > silence.
 
-**Phase 1** ran everything locally with Docker Compose, and **Phase 2** added tests and CI on every push. Since Nov 16, 2026, the cloud side runs on **AWS**: one EC2 server running the same Docker Compose stack behind HTTPS (Phase 3A), with nightly backups to S3 that have passed a restore test. Next come alarms, then fault-injection testing (4) and anomaly detection (5).
+**Phase 1** ran everything locally with Docker Compose, and **Phase 2** added tests and CI on every push. Since Nov 16, 2026, the cloud side runs on **AWS**: one EC2 server running the same Docker Compose stack behind HTTPS (Phase 3A), with nightly backups to S3 that have passed a restore test, and an outside check that alerts me if the server or its watchdog goes quiet. Next comes a server alarm, then fault-injection testing (4) and anomaly detection (5).
 
 ```
   HOME  (Raspberry Pi, Home Assistant OS)            CLOUD  (one AWS EC2 server, Docker Compose)
@@ -62,6 +62,7 @@ version (Lambda, API Gateway, RDS) is Phase 3B.
 | Production settings | `docker-compose.prod.yml` adds Caddy, removes the API's published port (`ports: !reset []`) and turns off the Swagger page; `.env` sets `COMPOSE_FILE` so plain `docker compose` uses both files | One compose file for development, a small override for production |
 | Secrets | `.env` lives only on the server (`chmod 600`), with a database password from `openssl rand` | Nothing secret in git |
 | Storage | A private S3 bucket in the account regional namespace: public access blocked, encrypted, versioned | Carried the database during the move; now holds the nightly backups |
+| Outside check | healthchecks.io: the watchdog pings it after each good check (1-minute period, 5 minutes' grace) | Something off the server notices if the server or the watchdog dies |
 | Cost | Roughly $15–20 a month, covered by AWS credits at first, with a budget alert | |
 
 Live health check: https://api.tidelinehomemonitoring.com/healthz
@@ -97,6 +98,23 @@ A systemd timer runs [`deploy/backup.sh`](deploy/backup.sh) at 3:30 a.m. New Yor
 - **Restore drill (Nov 28, 2026):** last night's backup, restored into a fresh Postgres 16
   container, matched the live database's counts exactly for everything stored before that
   day: 1 home, 28,879 heartbeats, 291,457 events and 28 alerts.
+
+### Outside check (since Dec 3, 2026)
+
+The watchdog runs on the server, so it can't report its own death. After each check that
+works, it pings [healthchecks.io](https://healthchecks.io), at most once a minute
+([`api/app/outside_check.py`](api/app/outside_check.py)). If the pings stop for about six
+minutes (a 1-minute period plus 5 minutes' grace), healthchecks.io emails me and pushes an
+ntfy alert to my phone. It's a dead man's switch.
+
+- **It pings only after a check that worked.** If the database fails, the watchdog keeps
+  running but its checks don't, so the pings stop and the alert still comes.
+- **The ping URL is a secret.** Anyone holding it could keep a dead check looking alive, so
+  it lives only in the server's `.env`, and a failed ping logs a warning without it (tested).
+- **Tested Dec 3–10, 2026:** stopping the watchdog brought the down alert by email and
+  phone; starting it again brought the all-clear by email. ntfy.sh turned that day's phone
+  push away with HTTP 429, a rate limit shared by every healthchecks.io user. The email
+  still arrived, which is why alerts go out two ways.
 
 ---
 
@@ -356,8 +374,9 @@ All `/v1` routes need `Authorization: Bearer <hwk_ key>`.
 **The watchdog runs off the Pi.** Detection has to live somewhere that survives the
 failure it's detecting. Locally it's its own container, and on AWS it's the same
 container on the EC2 server (a scheduled Lambda in Phase 3B). *Who watches the watchdog?*
-Next: a CloudWatch alarm on the server's health checks, plus an outside check that alerts
-if the watchdog itself goes quiet.
+An outside check: since Dec 3, 2026, the watchdog checks in with healthchecks.io after every
+good check, and if the check-ins stop, healthchecks.io alerts me (see Running on AWS). Next:
+a CloudWatch alarm on the server's health checks.
 
 **Only the server's clock counts.** A Raspberry Pi has no real-time clock and can boot
 with the wrong time. Staleness is computed from `received_at` (database time), never
@@ -444,9 +463,12 @@ and it moves to Lambda unchanged.
 
 ## Known limits (and which phase fixes them)
 
-- **No server alarm yet.** The watchdog runs on the server, so if the server itself stops,
-  nothing alerts me; a CloudWatch alarm and an outside check come next. (Nightly backups
-  to S3 are in place and restore-tested; see Running on AWS.)
+- **No automatic recovery yet.** If the server stops, the outside check alerts me within
+  about six minutes, but bringing it back is up to me; a CloudWatch alarm on the server's
+  health checks comes next. (Nightly backups to S3 are in place and restore-tested; see
+  Running on AWS.)
+- **The outside check's phone pushes can be turned away.** ntfy.sh rate-limits all of
+  healthchecks.io's pushes together, so one may fail with HTTP 429; the email copy is the backup.
 - **Plain HTTP when run locally.** Fine on a home network; the AWS server is HTTPS only.
 - **No rate limiting or request-size cap** yet — API Gateway provides both (Phase 3B).
 - **No data retention yet.** At a 60 s heartbeat, each home adds ~1,440 heartbeat rows a
@@ -465,7 +487,7 @@ and it moves to Lambda unchanged.
 |---|---|---|
 | 1 ✅ | Local API, schema, agent, watchdog | FastAPI, PostgreSQL, SQLAlchemy/Alembic, Docker Compose, asyncio |
 | 2 ✅ | Unit tests for the API and agent, GitHub Actions on every push | pytest, GitHub Actions |
-| 3A | Live since Nov 16, 2026: one EC2 server running the same Compose stack, HTTPS with Caddy, Session Manager instead of SSH, the live system moved over with no data lost, nightly backups to S3 since Nov 21 (restore-tested). Next: a CloudWatch alarm and an outside check | EC2, IAM, S3, Systems Manager, DNS, TLS, systemd, pg_dump/pg_restore |
+| 3A | Live since Nov 16, 2026: one EC2 server running the same Compose stack, HTTPS with Caddy, Session Manager instead of SSH, the live system moved over with no data lost, nightly backups to S3 since Nov 21 (restore-tested), and an outside check with healthchecks.io since Dec 3. Next: a CloudWatch alarm | EC2, IAM, S3, Systems Manager, DNS, TLS, systemd, pg_dump/pg_restore, healthchecks.io |
 | 3B | Serverless: API on Lambda + API Gateway (cheapest at this scale), RDS, EventBridge watchdog, SNS alerts, S3 archive, CloudWatch | AWS Lambda, API Gateway, RDS, EventBridge |
 | 4 | Automated fault injection: time-to-alert under a threshold, malformed and duplicate data | test automation, reliability engineering |
 | 5 | Anomaly detection: freezer drift, unusual water use | time-series analysis, ML |
